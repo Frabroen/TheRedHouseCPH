@@ -40,6 +40,12 @@ service cloud.firestore {
         || (signedIn() && onlyAddsSelfTo('pendingUids'));
       allow delete: if false;
 
+      // Bill files (images/PDFs), kept out of the house document (v24)
+      match /files/{fileId} {
+        allow read, write: if signedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/houses/$(code)).data.get('memberUids', {});
+      }
+
       match /devices/{token} {
         allow create, update: if signedIn()
           && request.resource.data.uid == request.auth.uid
