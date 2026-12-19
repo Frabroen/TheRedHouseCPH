@@ -1370,6 +1370,7 @@ input, textarea, select{border-radius:14px !important}
 
 </script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-messaging-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
 <script>
 // ══════════════════════════════════════════════
 // FIREBASE SETUP
@@ -1417,7 +1418,7 @@ var state={
   groupCode:null,
 };
 
-const APP_VERSION="v22-notifications";
+const APP_VERSION="v23-security";
 console.log("The Red House "+APP_VERSION);
 let currentYear       =new Date().getFullYear();
 let currentWeekNum    =getISOWeek(new Date());
@@ -1536,6 +1537,7 @@ function subscribeToHouse(code){
         }
         resolveLocalMember();
         try{checkNewActivity();}catch(e){console.error(e);}
+        try{renderPendingRequests();}catch(e){console.error(e);}
         const _who=state.roommates.find(r=>r.id===localMemberId);
         if(!window._loggedConnect){window._loggedConnect=true;logActivity('🟢',(_who?cleanName(_who.name):'Someone')+' connected');}
         updateNotifBadge();
@@ -3372,6 +3374,8 @@ async function obFinishCreate(){
 
   try{
     // Add timeout to detect connection issues
+    const _u=firebase.auth&&firebase.auth().currentUser;
+    if(_u){state.memberUids={};state.memberUids[_u.uid]={name:localStorage.getItem('rh_myname')||'',ts:new Date().toISOString()};}
     const savePromise=db.collection('houses').doc(code).set(sanitizeForFirestore(state));
     const timeoutPromise=new Promise((_,reject)=>setTimeout(()=>reject(new Error('Connection timeout — check internet')),10000));
     await Promise.race([savePromise, timeoutPromise]);
@@ -3467,6 +3471,20 @@ async function obJoinFromStep0(){
 
   try{
     setDbg('Fetching house '+code+'…');
+    const _ms=await ensureMembership(code,name);
+    if(_ms==='pending'){
+      if(btn){btn.textContent='Enter the house';btn.disabled=false;}
+      setDbg('');
+      showWaitingApproval(code);
+      return;
+    }
+    if(_ms==='missing'){
+      if(errEl){errEl.textContent='House not found — check the code.';errEl.style.display='block';}
+      localStorage.removeItem('rh_code');
+      if(btn){btn.textContent='Enter the house';btn.disabled=false;}
+      setDbg('');
+      return;
+    }
     const snap=await db.collection('houses').doc(code).get();
     const data=snap.data();
     setDbg('Got response. data='+(data?'yes':'null'));
@@ -4019,6 +4037,8 @@ async function switchToHouse(code){
   closeSettings();
   setSyncStatus('syncing');
   try{
+    const _ms=await ensureMembership(code);
+    if(_ms==='pending'){showWaitingApproval(code);return;}
     const snap=await db.collection('houses').doc(code).get();
     const data=snap.data();
     if(!data){showToast('House not found');return;}
@@ -4524,7 +4544,10 @@ function bootApp(){
   const savedCode=localStorage.getItem('rh_code');
   if(savedCode && !inCreateFlow){
     setSyncStatus('syncing');
-    db.collection('houses').doc(savedCode).get().then(snap=>{
+    ensureMembership(savedCode).then(st=>{
+      if(st==='pending'){showWaitingApproval(savedCode);throw 'pending';}
+      return db.collection('houses').doc(savedCode).get();
+    }).then(snap=>{
       const data=snap.data();
       if(data && !inCreateFlow){
         state=Object.assign(state,data);
@@ -4539,7 +4562,8 @@ function bootApp(){
         obEnterApp();
         setSyncStatus('offline');
       }
-    }).catch(()=>{
+    }).catch((e)=>{
+      if(e==='pending')return;
       // Firestore offline — enter anyway with saved code so user isn't stuck
       if(!inCreateFlow){
         state.groupCode=savedCode;
@@ -4708,9 +4732,9 @@ document.addEventListener('visibilitychange',()=>{
 });
 // Run boot
 if(document.readyState==='loading'){
-  document.addEventListener('DOMContentLoaded', bootApp);
+  document.addEventListener('DOMContentLoaded', startWithAuth);
 }else{
-  bootApp();
+  startWithAuth();
 }
 
 
@@ -4822,6 +4846,7 @@ async function enablePushNotifications(){
     if(!token){showToast('Could not turn on notifications');return;}
     await db.collection('houses').doc(state.groupCode).collection('devices').doc(token).set({
       token, memberId:localMemberId||null,
+      uid:(firebase.auth().currentUser||{}).uid||null,
       platform:_isIOS()?'ios':(/android/i.test(navigator.userAgent)?'android':'other'),
       updated:new Date().toISOString()
     });
@@ -4870,6 +4895,116 @@ function checkNewActivity(){
 }
 document.addEventListener('DOMContentLoaded',updatePushBox);
 setTimeout(updatePushBox,1500);
+
+// ══════════════════════════════════════════════
+// SECURITY: anonymous sign-in, approved phones (v23)
+// ══════════════════════════════════════════════
+function startWithAuth(){
+  let started=false;
+  const go=()=>{if(!started){started=true;bootApp();}};
+  try{
+    if(!firebase.auth){go();return;}
+    firebase.auth().onAuthStateChanged(u=>{if(u)go();});
+    setTimeout(()=>{
+      if(!firebase.auth().currentUser){
+        firebase.auth().signInAnonymously().catch(e=>{console.error('Auth error:',e);go();});
+      }
+    },300);
+    setTimeout(go,8000); // never leave the user stuck
+  }catch(e){console.error(e);go();}
+}
+
+// Returns 'member', 'pending', 'missing' or 'error'
+async function ensureMembership(code,name){
+  const u=firebase.auth&&firebase.auth().currentUser;
+  if(!u)return 'error';
+  const ref=db.collection('houses').doc(code);
+  try{
+    const snap=await ref.get();
+    const d=snap.data();
+    if(!d)return 'missing';
+    if(d.memberUids&&d.memberUids[u.uid])return 'member';
+  }catch(e){
+    if(e.code!=='permission-denied')return 'error';
+  }
+  const info={name:name||localStorage.getItem('rh_myname')||'',ts:new Date().toISOString(),
+    device:_isIOS()?'iPhone':(/android/i.test(navigator.userAgent)?'Android':'Computer')};
+  try{
+    await ref.update({['memberUids.'+u.uid]:info});
+    return 'member';
+  }catch(e){
+    if(e.code==='not-found')return 'missing';
+    if(e.code!=='permission-denied')return 'error';
+  }
+  try{
+    await ref.update({['pendingUids.'+u.uid]:info});
+    return 'pending';
+  }catch(e){
+    return 'missing';
+  }
+}
+
+function showWaitingApproval(code){
+  let el=document.getElementById('rh-waiting');
+  if(!el){
+    el=document.createElement('div');
+    el.id='rh-waiting';
+    el.style.cssText='position:fixed;inset:0;z-index:99999;background:#6B1010;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px;text-align:center;font-family:Inter,sans-serif';
+    el.innerHTML='<div style="font-size:44px">⏳</div><div style="font-size:20px;font-weight:700;margin:12px 0">Waiting for approval</div><div style="font-size:14px;line-height:1.5;max-width:320px;opacity:.9">For security, new phones must be approved. Ask a housemate to open The Red House and tap <b>Approve</b>.</div>';
+    document.body.appendChild(el);
+  }
+  clearInterval(window._rhWaitTimer);
+  window._rhWaitTimer=setInterval(async()=>{
+    const st=await ensureMembership(code);
+    if(st==='member'){clearInterval(window._rhWaitTimer);localStorage.setItem('rh_code',code);location.reload();}
+  },15000);
+}
+
+function renderPendingRequests(){
+  const pend=state.pendingUids||{};
+  const ids=Object.keys(pend);
+  let el=document.getElementById('rh-pending');
+  if(!ids.length){if(el)el.remove();return;}
+  if(!el){
+    el=document.createElement('div');
+    el.id='rh-pending';
+    el.style.cssText='position:fixed;left:10px;right:10px;top:10px;z-index:9999;display:flex;flex-direction:column;gap:8px';
+    document.body.appendChild(el);
+  }
+  el.innerHTML='';
+  ids.forEach(uid=>{
+    const p=pend[uid]||{};
+    const card=document.createElement('div');
+    card.style.cssText='background:#fff;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.2);padding:12px;font-family:Inter,sans-serif;font-size:13px;color:#222';
+    const t=document.createElement('div');
+    t.style.cssText='margin-bottom:8px';
+    t.textContent='📱 '+(p.name||'Someone')+' wants to join from a new '+(p.device||'device')+'.';
+    const a=document.createElement('button');
+    a.textContent='Approve';
+    a.style.cssText='background:#8B1A1A;color:#fff;border:none;border-radius:8px;padding:7px 14px;font-weight:600;margin-right:8px;cursor:pointer';
+    a.onclick=()=>decidePending(uid,true);
+    const r=document.createElement('button');
+    r.textContent='Reject';
+    r.style.cssText='background:#eee;color:#333;border:none;border-radius:8px;padding:7px 14px;font-weight:600;cursor:pointer';
+    r.onclick=()=>decidePending(uid,false);
+    card.appendChild(t);card.appendChild(a);card.appendChild(r);
+    el.appendChild(card);
+  });
+}
+
+async function decidePending(uid,approve){
+  const ref=db.collection('houses').doc(state.groupCode);
+  const p=(state.pendingUids||{})[uid]||{};
+  const upd={['pendingUids.'+uid]:firebase.firestore.FieldValue.delete()};
+  if(approve)upd['memberUids.'+uid]=Object.assign({},p,{approved:new Date().toISOString()});
+  try{
+    await ref.update(upd);
+    logActivity(approve?'✅':'⛔',(approve?'Approved':'Rejected')+' new phone: '+(p.name||'someone'));
+    showToast(approve?'✓ Phone approved':'Request rejected');
+  }catch(e){
+    console.error(e);showToast('Could not update — try again');
+  }
+}
 </script>
 
 <!-- REMOVE MEMBER MODAL -->
