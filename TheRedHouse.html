@@ -902,6 +902,10 @@ input, textarea, select{border-radius:14px !important}
         <span class="notif-title">Notifications</span>
         <button class="notif-clear" onclick="clearAllNotifs()">Mark all read</button>
       </div>
+      <div id="push-box" style="padding:8px 12px;border-bottom:0.5px solid rgba(0,0,0,0.08);font-size:12px">
+        <button id="push-btn" onclick="enablePushNotifications()" style="width:100%;padding:8px;border-radius:8px;border:none;background:#8B1A1A;color:#fff;font-weight:600;font-size:13px;cursor:pointer">🔔 Get notifications on this phone</button>
+        <div id="push-hint" style="margin-top:6px;color:#666;line-height:1.4"></div>
+      </div>
       <div class="notif-list" id="notif-list"></div>
     </div>
     <div id="notif-backdrop" onclick="closeNotifPanel()" style="display:none;position:fixed;inset:0;z-index:59"></div>
@@ -1365,6 +1369,7 @@ input, textarea, select{border-radius:14px !important}
 //# sourceMappingURL=firebase-firestore-compat.js.map
 
 </script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-messaging-compat.js"></script>
 <script>
 // ══════════════════════════════════════════════
 // FIREBASE SETUP
@@ -1412,7 +1417,7 @@ var state={
   groupCode:null,
 };
 
-const APP_VERSION="v21-partialsave";
+const APP_VERSION="v22-notifications";
 console.log("The Red House "+APP_VERSION);
 let currentYear       =new Date().getFullYear();
 let currentWeekNum    =getISOWeek(new Date());
@@ -1530,6 +1535,7 @@ function subscribeToHouse(code){
           }
         }
         resolveLocalMember();
+        try{checkNewActivity();}catch(e){console.error(e);}
         const _who=state.roommates.find(r=>r.id===localMemberId);
         if(!window._loggedConnect){window._loggedConnect=true;logActivity('🟢',(_who?cleanName(_who.name):'Someone')+' connected');}
         updateNotifBadge();
@@ -4769,6 +4775,101 @@ window.renderBills=renderBills;window.viewBill=viewBill;window.deleteBill=delete
 window.openEmojiPicker=openEmojiPicker;window.closeEmojiPicker=closeEmojiPicker;
 window.addReaction=addReaction;window.renderGoodNews=renderGoodNews;
 window.openColorPicker=openColorPicker;window.selectColor=selectColor;window.closeColorPicker=closeColorPicker;window.confirmColorPick=confirmColorPick;
+
+// ══════════════════════════════════════════════
+// PUSH NOTIFICATIONS (v22)
+// ══════════════════════════════════════════════
+const PUSH_VAPID_KEY="BIQHU6z8r9h4UGT-GAo7Gm-EukZD6GXVvhs1gRe9zmeCDgAAdGRT1HwM7XHjjQQOylWLQZ0u_i8NZcnmn0WRUtI";
+const PUSH_TOKEN_KEY='rh_push_token';
+
+function _isIOS(){return /iphone|ipad|ipod/i.test(navigator.userAgent);}
+function _isStandalone(){return window.matchMedia&&window.matchMedia('(display-mode: standalone)').matches||window.navigator.standalone===true;}
+
+function updatePushBox(){
+  const btn=document.getElementById('push-btn'), hint=document.getElementById('push-hint');
+  if(!btn||!hint)return;
+  if(!('Notification' in window)||!('serviceWorker' in navigator)){
+    if(_isIOS()&&!_isStandalone()){
+      btn.style.display='none';
+      hint.textContent='On iPhone: tap Share → "Add to Home Screen", open The Red House from the home screen and come back here to turn on notifications.';
+    }else{
+      btn.style.display='none';
+      hint.textContent='This browser does not support notifications.';
+    }
+    return;
+  }
+  if(Notification.permission==='granted'&&localStorage.getItem(PUSH_TOKEN_KEY)){
+    btn.style.display='none';
+    hint.textContent='✓ Notifications are on for this phone.';
+  }else if(Notification.permission==='denied'){
+    btn.style.display='none';
+    hint.textContent='Notifications are blocked. Allow them for The Red House in your phone settings.';
+  }else{
+    btn.style.display='';
+    hint.textContent='Get a notification when there is a new bill or a new chat message.';
+  }
+}
+
+async function enablePushNotifications(){
+  try{
+    if(!state.groupCode){showToast('Join your house first');return;}
+    resolveLocalMember();
+    const perm=await Notification.requestPermission();
+    if(perm!=='granted'){updatePushBox();showToast('Notifications not allowed');return;}
+    const reg=await navigator.serviceWorker.register('./firebase-messaging-sw.js');
+    await navigator.serviceWorker.ready;
+    const token=await firebase.messaging().getToken({vapidKey:PUSH_VAPID_KEY,serviceWorkerRegistration:reg});
+    if(!token){showToast('Could not turn on notifications');return;}
+    await db.collection('houses').doc(state.groupCode).collection('devices').doc(token).set({
+      token, memberId:localMemberId||null,
+      platform:_isIOS()?'ios':(/android/i.test(navigator.userAgent)?'android':'other'),
+      updated:new Date().toISOString()
+    });
+    localStorage.setItem(PUSH_TOKEN_KEY,token);
+    updatePushBox();
+    showToast('✓ Notifications on');
+  }catch(e){
+    console.error('Push setup error:',e);
+    showToast('Could not turn on notifications');
+  }
+}
+
+// Messages that arrive while the app is open: show them inside the app
+try{
+  if(firebase.messaging&&firebase.messaging.isSupported&&firebase.messaging.isSupported()){
+    firebase.messaging().onMessage(p=>{
+      const n=(p&&(p.notification||p.data))||{};
+      if(n.title||n.body)showToast((n.title?n.title+': ':'')+(n.body||''));
+    });
+  }
+}catch(e){}
+
+// In-app notifications for new bills and chat messages written by others
+function checkNewActivity(){
+  if(!state.groupCode)return;
+  const key='rh_seen_activity_'+state.groupCode;
+  const billIds=(state.bills||[]).map(b=>b.id);
+  const chatIds=(state.houseChat||[]).map(m=>m.id);
+  let seen=null;
+  try{seen=JSON.parse(localStorage.getItem(key)||'null');}catch(e){}
+  if(seen){
+    (state.bills||[]).forEach(b=>{
+      if(!seen.bills.includes(b.id)&&b.uploadedBy!==localMemberId){
+        const label=(BILL_LABELS[b.category||'electricity']||'Bills');
+        addNotif('bill','New file in '+label+': '+b.name,'📄');
+      }
+    });
+    (state.houseChat||[]).forEach(m=>{
+      if(!seen.chat.includes(m.id)&&m.authorId!==localMemberId){
+        const a=(state.roommates||[]).find(r=>r.id===m.authorId);
+        addNotif('chat','💬 '+(a?cleanName(a.name):'Someone')+': '+String(m.text||'').slice(0,40),'💬');
+      }
+    });
+  }
+  try{localStorage.setItem(key,JSON.stringify({bills:billIds,chat:chatIds}));}catch(e){}
+}
+document.addEventListener('DOMContentLoaded',updatePushBox);
+setTimeout(updatePushBox,1500);
 </script>
 
 <!-- REMOVE MEMBER MODAL -->
