@@ -1412,7 +1412,7 @@ var state={
   groupCode:null,
 };
 
-const APP_VERSION="v20-weekclick";
+const APP_VERSION="v21-partialsave";
 console.log("The Red House "+APP_VERSION);
 let currentYear       =new Date().getFullYear();
 let currentWeekNum    =getISOWeek(new Date());
@@ -1464,13 +1464,38 @@ function save(){
     try{
       const _pl=sanitizeForFirestore(state);
       if(JSON.stringify(_pl).length>800000)showToast('⚠ Data large — consider deleting old receipts');
-      await db.collection('houses').doc(state.groupCode).set(_pl);
+      // Save only the top-level fields that changed since the last sync, so that
+      // simultaneous edits to different parts (bills, tasks, chat...) never overwrite each other.
+      const _changed={};
+      Object.keys(_pl).forEach(k=>{
+        const j=JSON.stringify(_pl[k]);
+        if(_lastSynced[k]!==j)_changed[k]=_pl[k];
+      });
+      Object.keys(_lastSynced).forEach(k=>{
+        if(!(k in _pl))_changed[k]=firebase.firestore.FieldValue.delete();
+      });
+      if(!Object.keys(_changed).length){setSyncStatus('saved');return;}
+      const _ref=db.collection('houses').doc(state.groupCode);
+      try{
+        await _ref.update(_changed);
+      }catch(err){
+        if(err&&err.code==='not-found')await _ref.set(_pl);
+        else throw err;
+      }
+      _rememberSynced(_pl);
       setSyncStatus('saved');
     }catch(e){
       console.error('Firestore save error:',e);
       setSyncStatus('offline');
     }
   },400);
+}
+
+// Last version of each top-level field known to be on the server
+var _lastSynced={};
+function _rememberSynced(data){
+  _lastSynced={};
+  Object.keys(data||{}).forEach(k=>{_lastSynced[k]=JSON.stringify(data[k]);});
 }
 
 // Remove undefined values (Firestore doesn't accept them)
@@ -1486,6 +1511,7 @@ function subscribeToHouse(code){
     (snap)=>{
       const data=snap.data();
       if(data){
+        _rememberSynced(sanitizeForFirestore(data));
         state=Object.assign(state, data);
         state.groupCode=code;
         recomputeNextId();
@@ -1527,6 +1553,7 @@ async function manualRefresh(){
     const snap=await db.collection('houses').doc(state.groupCode).get();
     const data=snap.data();
     if(data){
+      _rememberSynced(sanitizeForFirestore(data));
       state=Object.assign(state,data);
       state.groupCode=state.groupCode;
       updateNotifBadge();
