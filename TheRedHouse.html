@@ -1418,7 +1418,7 @@ var state={
   groupCode:null,
 };
 
-const APP_VERSION="v23-security";
+const APP_VERSION="v24-lighter";
 console.log("The Red House "+APP_VERSION);
 let currentYear       =new Date().getFullYear();
 let currentWeekNum    =getISOWeek(new Date());
@@ -1538,6 +1538,7 @@ function subscribeToHouse(code){
         resolveLocalMember();
         try{checkNewActivity();}catch(e){console.error(e);}
         try{renderPendingRequests();}catch(e){console.error(e);}
+        try{migrateBillFiles();}catch(e){console.error(e);}
         const _who=state.roommates.find(r=>r.id===localMemberId);
         if(!window._loggedConnect){window._loggedConnect=true;logActivity('🟢',(_who?cleanName(_who.name):'Someone')+' connected');}
         updateNotifBadge();
@@ -2734,7 +2735,7 @@ function sendTaskComment(taskId){
   save();
 }
 
-function toggleTask(id){const t=state.tasks.find(x=>x.id===id);if(t){t.done=!t.done;if(t.done){addNotif('task_done','Task completed: '+t.name,'✅');logActivity('✅','Task completed: '+t.name);}save();renderTasks();}}
+function toggleTask(id){const t=state.tasks.find(x=>x.id===id);if(t){t.done=!t.done;if(t.done){t.doneBy=localMemberId||null;t.doneAt=new Date().toISOString();}else{delete t.doneBy;delete t.doneAt;}if(t.done){addNotif('task_done','Task completed: '+t.name,'✅');logActivity('✅','Task completed: '+t.name);}save();renderTasks();}}
 function deleteTask(id){state.tasks=state.tasks.filter(t=>t.id!==id);save();renderTasks();showToast('Task removed');}
 
 let localMemberId=null; // set after login
@@ -3718,7 +3719,8 @@ function editBill(id){
   document.getElementById('bill-name').value=b.name||'';
   document.getElementById('bill-month').value=b.month||new Date().getMonth()+1;
   // Keep existing file unless a new one is chosen
-  billPreviewData=b.data; billPreviewType=b.type;
+  billPreviewData=b.data||_billFileCache[b.id]||null; billPreviewType=b.type;
+  if(!billPreviewData){getBillData(b).then(d=>{billPreviewData=d;});}
   document.getElementById('bill-preview').innerHTML=b.type==='pdf'
     ?'<div style="font-size:28px">📄</div><div style="font-size:11px;color:var(--ink3)">Current PDF</div>'
     :`<img src="${b.data}" style="max-width:100%;max-height:120px;border-radius:6px;object-fit:contain">`;
@@ -3746,6 +3748,7 @@ function confirmBillUpload(){
       b.name=name; b.month=month; b.topic=topic||null;
       b.category=currentBillCategory||'electricity';
       b.type=billPreviewType; b.data=billPreviewData;
+      storeBillFile(b).then(()=>{save();renderBills();});
     }
     closeBillUpload();
     document.getElementById('bill-file').value='';
@@ -3753,14 +3756,16 @@ function confirmBillUpload(){
     save();renderBills();updateBillBadges();showToast('✓ Invoice updated');
     return;
   }
-  state.bills.push({
+  const _newBill={
     id:++nextId, name, month, year:currentYear,
     category:currentBillCategory||'electricity',
     topic: topic||null,
     type:billPreviewType, data:billPreviewData,
     date:new Date().toISOString().slice(0,10),
     uploadedBy:localMemberId||1
-  });
+  };
+  state.bills.push(_newBill);
+  storeBillFile(_newBill).then(()=>{save();renderBills();});
   closeBillUpload();
   document.getElementById('bill-file').value='';
   const billLabel=BILL_LABELS[currentBillCategory]||'Bill';logActivity('📄','Bill uploaded to '+billLabel);addNotif('bill','New file in '+billLabel+': '+name,'📄');markBillsSeen(currentBillCategory);save();renderBills();updateBillBadges();showToast('✓ Saved!');
@@ -3830,11 +3835,12 @@ function renderBillSection(cat){
     listEl.innerHTML='<div class="empty" style="padding:12px 0 4px"><i class="ti ti-file-off"></i>Nothing uploaded yet</div>';
     return;
   }
+  setTimeout(()=>hydrateBillImages(listEl),0);
   listEl.innerHTML=filtered.map(b=>{
     const uploader=rm(b.uploadedBy);
     const thumb=b.type==='pdf'
       ?`<div class="bill-thumb-pdf" onclick="window.viewBill(${b.id})">📄</div>`
-      :`<img class="bill-thumb" src="${b.data}" onclick="window.viewBill(${b.id})">`;
+      :`<img class="bill-thumb" data-bill="${b.id}" src="${b.data||BILL_PLACEHOLDER}" onclick="window.viewBill(${b.id})">`;
     const topicTag=b.topic?`<span style="background:var(--blue-light);color:var(--blue-dk);font-size:9px;font-weight:600;padding:1px 6px;border-radius:10px;margin-left:4px">${b.topic}</span>`:'';
     const dateLabel=cat==='info'?b.date:(MONTHS_FULL[b.month-1]+' '+b.year);
     return `<div class="bill-item">
@@ -3854,9 +3860,11 @@ function renderBills(){
   updateBillBadges();
 }
 
-function viewBill(id){
+async function viewBill(id){
   const b=(state.bills||[]).find(x=>x.id===id);
   if(!b)return;
+  const _data=await getBillData(b);
+  if(!_data){showToast('Could not load the file');return;}
   let lb=document.getElementById('receipt-lightbox');
   if(!lb){
     lb=document.createElement('div');
@@ -3866,14 +3874,15 @@ function viewBill(id){
     document.body.appendChild(lb);
   }
   lb.innerHTML=b.type==='pdf'
-    ?`<iframe src="${b.data}" style="width:95vw;height:90vh;border:none;border-radius:8px"></iframe>`
-    :`<img src="${b.data}" style="max-width:95vw;max-height:90vh;object-fit:contain;border-radius:8px">`;
+    ?`<iframe src="${_data}" style="width:95vw;height:90vh;border:none;border-radius:8px"></iframe>`
+    :`<img src="${_data}" style="max-width:95vw;max-height:90vh;object-fit:contain;border-radius:8px">`;
   lb.style.display='flex';
 }
 
 function deleteBill(id){
   if(!confirm('Delete this bill?'))return;
   state.bills=(state.bills||[]).filter(b=>b.id!==id);
+  try{billFileRef(id).delete();}catch(e){}
   save(); renderBills(); showToast('Deleted');
 }
 
@@ -4136,7 +4145,7 @@ function logActivity(icon, text){
     memberId:localMemberId
   });
   // Keep last 300 entries total
-  if(state.activityLog.length>300)state.activityLog=state.activityLog.slice(0,300);
+  if(state.activityLog.length>120)state.activityLog=state.activityLog.slice(0,120);
   save();
 }
 
@@ -4875,8 +4884,17 @@ function checkNewActivity(){
   const key='rh_seen_activity_'+state.groupCode;
   const billIds=(state.bills||[]).map(b=>b.id);
   const chatIds=(state.houseChat||[]).map(m=>m.id);
+  const doneIds=(state.tasks||[]).filter(t=>t.done).map(t=>t.id);
   let seen=null;
   try{seen=JSON.parse(localStorage.getItem(key)||'null');}catch(e){}
+  if(seen&&seen.tasksDone){
+    (state.tasks||[]).forEach(t=>{
+      if(t.done&&!seen.tasksDone.includes(t.id)&&t.doneBy!==localMemberId){
+        const a=(state.roommates||[]).find(r=>r.id===t.doneBy);
+        addNotif('task_done','✅ '+(a?cleanName(a.name):'Someone')+' completed: '+t.name,'✅');
+      }
+    });
+  }
   if(seen){
     (state.bills||[]).forEach(b=>{
       if(!seen.bills.includes(b.id)&&b.uploadedBy!==localMemberId){
@@ -4891,7 +4909,7 @@ function checkNewActivity(){
       }
     });
   }
-  try{localStorage.setItem(key,JSON.stringify({bills:billIds,chat:chatIds}));}catch(e){}
+  try{localStorage.setItem(key,JSON.stringify({bills:billIds,chat:chatIds,tasksDone:doneIds}));}catch(e){}
 }
 document.addEventListener('DOMContentLoaded',updatePushBox);
 setTimeout(updatePushBox,1500);
@@ -5004,6 +5022,62 @@ async function decidePending(uid,approve){
   }catch(e){
     console.error(e);showToast('Could not update — try again');
   }
+}
+
+// ══════════════════════════════════════════════
+// BILL FILES IN THEIR OWN DOCUMENTS (v24)
+// Keeps the house document small: images live in houses/<code>/files/<billId>
+// ══════════════════════════════════════════════
+const BILL_PLACEHOLDER='data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==';
+const _billFileCache={};
+function billFileRef(id){return db.collection('houses').doc(state.groupCode).collection('files').doc(String(id));}
+
+async function getBillData(b){
+  if(b.data)return b.data;
+  if(_billFileCache[b.id])return _billFileCache[b.id];
+  try{
+    const snap=await billFileRef(b.id).get();
+    const d=snap.data();
+    if(d&&d.data){_billFileCache[b.id]=d.data;return d.data;}
+  }catch(e){console.error('File load error:',e);}
+  return null;
+}
+
+function hydrateBillImages(root){
+  (root||document).querySelectorAll('img[data-bill]').forEach(async img=>{
+    if(img.src&&img.src!==BILL_PLACEHOLDER&&!img.src.endsWith(BILL_PLACEHOLDER))return;
+    const b=(state.bills||[]).find(x=>String(x.id)===img.dataset.bill);
+    if(!b)return;
+    const d=await getBillData(b);
+    if(d)img.src=d;
+  });
+}
+
+// Moves a bill's file out of the house document. Keeps it inline if the write fails.
+async function storeBillFile(b){
+  if(!b||!b.data||!state.groupCode)return;
+  try{
+    await billFileRef(b.id).set({data:b.data,type:b.type||'image',name:b.name||'',ts:new Date().toISOString()});
+    _billFileCache[b.id]=b.data;
+    b.data=null; b.hasFile=true;
+  }catch(e){console.error('File store error:',e);}
+}
+
+// One-time move of the old bills that still carry their file inside the house document
+async function migrateBillFiles(){
+  if(window._billMigrating||!state.groupCode)return;
+  const todo=(state.bills||[]).filter(b=>b.data);
+  if(!todo.length)return;
+  window._billMigrating=true;
+  let moved=0;
+  for(const b of todo){
+    const before=b.data;
+    await storeBillFile(b);
+    if(!b.data&&before)moved++;
+    else break;
+  }
+  if(moved){save();console.log('Moved '+moved+' bill files out of the house document');}
+  window._billMigrating=false;
 }
 </script>
 
