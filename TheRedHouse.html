@@ -1155,6 +1155,20 @@ input, textarea, select{border-radius:14px !important}
   <i class="ti ti-plus" aria-hidden="true"></i>
 </button>
 
+<!-- NEW YEAR MODAL -->
+<div class="modal-bg" id="modal-newyear-bg" style="display:none;align-items:center;justify-content:center">
+  <div class="modal" style="max-width:360px;text-align:center;padding:34px 26px;background:linear-gradient(160deg,#2A1410 0%,#3A1A12 55%,#5A2418 100%);border:1px solid rgba(255,200,120,0.25);box-shadow:0 20px 60px rgba(0,0,0,0.5);position:relative;overflow:hidden">
+    <canvas id="ny-fireworks" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0"></canvas>
+    <div style="position:relative;z-index:1">
+      <div style="font-size:52px;line-height:1;margin-bottom:6px">🎉</div>
+      <div style="font-size:13px;letter-spacing:2px;text-transform:uppercase;color:#E8B06A;font-weight:700;margin-bottom:8px">2027</div>
+      <div style="font-size:30px;font-weight:800;color:#fff;line-height:1.15;margin-bottom:12px;font-family:Inter,sans-serif">Happy New Year!</div>
+      <div style="font-size:15px;color:rgba(255,255,255,0.82);line-height:1.5;margin-bottom:24px">Wishing everyone at The Red House a wonderful 2027 — here's to a clean, cozy and happy year together! 🥂✨</div>
+      <button onclick="dismissNewYear()" style="width:100%;padding:15px;border-radius:16px;border:none;cursor:pointer;background:linear-gradient(135deg,#E8B06A,#D4904A);color:#2A1410;font-size:15px;font-weight:800;font-family:Inter,sans-serif">Cheers! 🥂</button>
+    </div>
+  </div>
+</div>
+
 <!-- ADD MODAL -->
 <div class="modal-bg" id="modal-bg" onclick="maybeClose(event,'modal-bg')">
   <div class="modal">
@@ -1418,7 +1432,7 @@ var state={
   groupCode:null,
 };
 
-const APP_VERSION="v24-lighter";
+const APP_VERSION="v25-2027";
 console.log("The Red House "+APP_VERSION);
 let currentYear       =new Date().getFullYear();
 let currentWeekNum    =getISOWeek(new Date());
@@ -1522,17 +1536,25 @@ function subscribeToHouse(code){
         state.groupCode=code;
         recomputeNextId();
 
-        // Always ensure W26=José and W27=Isabell as fixed swaps
+        // Fixed anchors so the rotation stays correct across year boundaries.
+        // 2026: W26=José, W27=Isabell. 2027: W1=Isabell (so the sequence
+        // Isabell→José→Akito→Amalie continues cleanly from end of 2026).
         if(state.roommates&&state.roommates.length>=2){
           const _f=n=>state.roommates.find(r=>cleanName(r.name||'').toLowerCase().includes(n.toLowerCase()));
           const isa=_f('sabell'),jos=_f('os');
           if(!state.swaps)state.swaps={};
           if(jos) state.swaps['2026-W26']=jos.id;
           if(isa) state.swaps['2026-W27']=isa.id;
-          // Clear accidental swaps W28+ so lookahead algorithm runs freely
+          if(isa) state.swaps['2027-W01']=isa.id; // anchor 2027 start
+          // Clear accidental swaps so the lookahead algorithm runs freely.
+          // isoStr() pads weeks <10 with a zero, so delete both forms.
           if(!state._swapsCleanedV2){
-            for(let w=28;w<=52;w++) delete state.swaps['2026-W'+w];
+            for(let w=28;w<=52;w++){ delete state.swaps['2026-W'+w]; delete state.swaps['2026-W'+String(w).padStart(2,'0')]; }
             state._swapsCleanedV2=true;
+          }
+          if(!state._swapsCleaned2027){
+            for(let w=2;w<=52;w++){ delete state.swaps['2027-W'+w]; delete state.swaps['2027-W'+String(w).padStart(2,'0')]; }
+            state._swapsCleaned2027=true;
           }
         }
         resolveLocalMember();
@@ -3565,10 +3587,95 @@ function obEnterApp(){
     subscribeToHouse(state.groupCode);
     buildYearSelect();
     renderSchedule();
+    maybeShowNewYear();
   }catch(e){
     alert('Error entering app: '+e.message+'\n'+e.stack);
   }
 }
+
+// ══════════════════════════════════════════════
+// NEW YEAR GREETING (once per person, first 2027 open)
+// ══════════════════════════════════════════════
+function maybeShowNewYear(){
+  try{
+    if(new Date().getFullYear()!==2027) return; // only in 2027
+    const key='rh_newyear2027_'+(state.groupCode||'x');
+    if(localStorage.getItem(key)) return;        // already seen on this device
+    const bg=document.getElementById('modal-newyear-bg');
+    if(bg){ bg.style.display='flex'; startFireworks(); }
+  }catch(e){}
+}
+function dismissNewYear(){
+  try{ localStorage.setItem('rh_newyear2027_'+(state.groupCode||'x'),'1'); }catch(e){}
+  stopFireworks();
+  const bg=document.getElementById('modal-newyear-bg');
+  if(bg) bg.style.display='none';
+}
+window.maybeShowNewYear=maybeShowNewYear;
+window.dismissNewYear=dismissNewYear;
+
+// ── Fireworks animation (runs only while the New Year modal is open) ──
+let _fwRaf=null, _fwRockets=[], _fwParticles=[], _fwLast=0, _fwSpawn=0;
+function startFireworks(){
+  const cv=document.getElementById('ny-fireworks');
+  if(!cv) return;
+  const ctx=cv.getContext('2d');
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  function resize(){
+    const r=cv.getBoundingClientRect();
+    cv.width=Math.max(1,Math.round(r.width*dpr));
+    cv.height=Math.max(1,Math.round(r.height*dpr));
+  }
+  resize();
+  _fwRockets=[]; _fwParticles=[]; _fwSpawn=0; _fwLast=performance.now();
+  const COLORS=['#E8B06A','#FF5A4D','#FFD966','#FF8A5B','#FFE8C2','#F27C5A'];
+  const W=()=>cv.width, H=()=>cv.height;
+  function launch(){
+    _fwRockets.push({x:(0.2+Math.random()*0.6)*W(),y:H(),vy:-(6+Math.random()*3)*dpr,
+      ty:(0.15+Math.random()*0.35)*H(),color:COLORS[Math.floor(Math.random()*COLORS.length)]});
+  }
+  function burst(x,y,color){
+    const n=36+Math.floor(Math.random()*20);
+    for(let i=0;i<n;i++){
+      const a=(Math.PI*2*i)/n, sp=(1.5+Math.random()*2.6)*dpr;
+      _fwParticles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,life:1,
+        color:Math.random()<0.75?color:COLORS[Math.floor(Math.random()*COLORS.length)]});
+    }
+  }
+  function frame(now){
+    const dt=Math.min((now-_fwLast)/16.67,2.5); _fwLast=now;
+    ctx.globalCompositeOperation='source-over';
+    ctx.fillStyle='rgba(26,12,8,0.28)';
+    ctx.fillRect(0,0,W(),H());
+    ctx.globalCompositeOperation='lighter';
+    _fwSpawn-=dt;
+    if(_fwSpawn<=0){ launch(); _fwSpawn=18+Math.random()*26; }
+    for(let i=_fwRockets.length-1;i>=0;i--){
+      const r=_fwRockets[i]; r.y+=r.vy*dt; r.vy+=0.04*dpr*dt;
+      ctx.fillStyle=r.color; ctx.beginPath(); ctx.arc(r.x,r.y,2*dpr,0,Math.PI*2); ctx.fill();
+      if(r.y<=r.ty||r.vy>=0){ burst(r.x,r.y,r.color); _fwRockets.splice(i,1); }
+    }
+    for(let i=_fwParticles.length-1;i>=0;i--){
+      const p=_fwParticles[i];
+      p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=0.035*dpr*dt; p.vx*=0.985; p.life-=0.012*dt;
+      if(p.life<=0){ _fwParticles.splice(i,1); continue; }
+      ctx.globalAlpha=Math.max(0,p.life);
+      ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(p.x,p.y,2.1*dpr,0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+    _fwRaf=requestAnimationFrame(frame);
+  }
+  cancelAnimationFrame(_fwRaf);
+  _fwRaf=requestAnimationFrame(frame);
+}
+function stopFireworks(){
+  if(_fwRaf){ cancelAnimationFrame(_fwRaf); _fwRaf=null; }
+  _fwRockets=[]; _fwParticles=[];
+  const cv=document.getElementById('ny-fireworks');
+  if(cv){ const ctx=cv.getContext('2d'); ctx&&ctx.clearRect(0,0,cv.width,cv.height); }
+}
+window.startFireworks=startFireworks;
+window.stopFireworks=stopFireworks;
 
 
 
