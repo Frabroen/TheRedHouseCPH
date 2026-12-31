@@ -1,9 +1,11 @@
 rules_version = '2';
 
-// Reglas de seguridad de The Red House (v23)
+// Reglas de seguridad de The Red House (v27)
 // - Solo los teléfonos aprobados de cada casa (memberUids) pueden leer y escribir.
 // - Un teléfono nuevo solo puede añadirse a sí mismo a la lista de espera (pendingUids),
-//   o directamente como miembro mientras la casa tenga el periodo de transición abierto (joinOpenUntil).
+//   hasta que el administrador de la casa (ownerUids) lo apruebe.
+// - Solo el administrador cambia quién tiene acceso. Si la casa aún no tiene, lo es el primer
+//   teléfono aprobado que lo pida en Ajustes. Para empezar de nuevo, se borra ownerUids en la consola.
 // - Nadie puede listar las casas ni borrarlas.
 // - Sandra entra con una cuenta de servicio, que no depende de estas reglas.
 
@@ -16,6 +18,16 @@ service cloud.firestore {
 
     function isMember(data) {
       return signedIn() && request.auth.uid in data.get('memberUids', {});
+    }
+
+    // Administrador de la casa: el único que aprueba, rechaza o quita teléfonos.
+    function isAdmin(data) {
+      return signedIn() && request.auth.uid in data.get('ownerUids', {});
+    }
+
+    function touchesAccess() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['memberUids', 'pendingUids', 'ownerUids', 'joinOpenUntil']);
     }
 
     // The update only adds the caller's own uid to the given map field
@@ -34,9 +46,8 @@ service cloud.firestore {
       allow list: if false;
       allow create: if signedIn()
         && request.auth.uid in request.resource.data.get('memberUids', {});
-      allow update: if isMember(resource.data)
-        || (signedIn() && onlyAddsSelfTo('memberUids')
-            && resource.data.get('joinOpenUntil', timestamp.value(0)) > request.time)
+      allow update: if (isMember(resource.data) && (isAdmin(resource.data) || !touchesAccess()))
+        || (isMember(resource.data) && !('ownerUids' in resource.data) && onlyAddsSelfTo('ownerUids'))
         || (signedIn() && onlyAddsSelfTo('pendingUids'));
       allow delete: if false;
 

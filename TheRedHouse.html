@@ -1274,6 +1274,11 @@ input, textarea, select{border-radius:14px !important}
         <button onclick="closeSettings();openStorageManager()" style="background:none;border:none;cursor:pointer;color:var(--red);font-size:12px;font-weight:600;font-family:Inter,sans-serif">Open ›</button>
       </div>
     </div>
+    <!-- Phones allowed in the house -->
+    <div class="card">
+      <div class="card-header"><span class="card-title">Phones with access</span></div>
+      <div id="house-access"></div>
+    </div>
     <!-- My houses -->
     <div class="card">
       <div class="card-header">
@@ -1432,7 +1437,7 @@ var state={
   groupCode:null,
 };
 
-const APP_VERSION="v26-badgefix";
+const APP_VERSION="v27-houseadmin";
 console.log("The Red House "+APP_VERSION);
 let currentYear       =new Date().getFullYear();
 let currentWeekNum    =getISOWeek(new Date());
@@ -1488,11 +1493,12 @@ function save(){
       // simultaneous edits to different parts (bills, tasks, chat...) never overwrite each other.
       const _changed={};
       Object.keys(_pl).forEach(k=>{
+        if(ACCESS_KEYS.includes(k))return;
         const j=JSON.stringify(_pl[k]);
         if(_lastSynced[k]!==j)_changed[k]=_pl[k];
       });
       Object.keys(_lastSynced).forEach(k=>{
-        if(!(k in _pl))_changed[k]=firebase.firestore.FieldValue.delete();
+        if(!(k in _pl)&&!ACCESS_KEYS.includes(k))_changed[k]=firebase.firestore.FieldValue.delete();
       });
       if(!Object.keys(_changed).length){setSyncStatus('saved');return;}
       const _ref=db.collection('houses').doc(state.groupCode);
@@ -1520,8 +1526,24 @@ function _rememberSynced(data){
 
 // Remove undefined values (Firestore doesn't accept them)
 function sanitizeForFirestore(obj){
-  return JSON.parse(JSON.stringify(obj, (_,v)=>v===undefined?null:v));
+  return cleanIncoming(JSON.parse(JSON.stringify(obj, (_,v)=>v===undefined?null:v)));
 }
+
+// Every text coming from (or going to) the database is made harmless in one place:
+// < > " become entities, so it can only ever be shown as text, never run as code.
+// Safe to repeat: texts that are already clean don't change.
+function cleanText(s){return /[<>"]/.test(s)?s.replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'):s;}
+function cleanIncoming(v){
+  if(typeof v==='string')return cleanText(v);
+  if(Array.isArray(v))return v.map(cleanIncoming);
+  if(v&&typeof v==='object'&&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null)){
+    const o={};Object.keys(v).forEach(k=>{o[k]=cleanIncoming(v[k]);});return o;
+  }
+  return v; // numbers, booleans, null, Firestore timestamps
+}
+
+// Who can get in. Only the house admin changes these, and never through save().
+const ACCESS_KEYS=['memberUids','pendingUids','ownerUids','joinOpenUntil'];
 
 // Subscribe to real-time updates from Firestore
 function subscribeToHouse(code){
@@ -1532,7 +1554,8 @@ function subscribeToHouse(code){
       const data=snap.data();
       if(data){
         _rememberSynced(sanitizeForFirestore(data));
-        state=Object.assign(state, data);
+        state=Object.assign(state, cleanIncoming(data));
+        ACCESS_KEYS.forEach(k=>{if(!(k in data))delete state[k];});
         state.groupCode=code;
         recomputeNextId();
 
@@ -1585,7 +1608,7 @@ async function manualRefresh(){
     const data=snap.data();
     if(data){
       _rememberSynced(sanitizeForFirestore(data));
-      state=Object.assign(state,data);
+      state=Object.assign(state,cleanIncoming(data));
       state.groupCode=state.groupCode;
       updateNotifBadge();
       updateBillBadges();
@@ -2838,6 +2861,7 @@ function renderSettingsModal(){
   if(codeEl)codeEl.textContent=state.groupCode||'—';
 
   refreshHouseList();
+  renderAccessCard();
   document.getElementById('roommate-config-list').innerHTML=state.roommates.map(r=>`
     <div class="rm-cfg-item">${avatar(r,32)}
       <div style="flex:1"><div style="font-size:13px;font-weight:500">${r.name}</div>
@@ -3405,7 +3429,7 @@ async function obFinishCreate(){
   try{
     // Add timeout to detect connection issues
     const _u=firebase.auth&&firebase.auth().currentUser;
-    if(_u){state.memberUids={};state.memberUids[_u.uid]={name:localStorage.getItem('rh_myname')||'',ts:new Date().toISOString()};}
+    if(_u){state.memberUids={};state.memberUids[_u.uid]={name:localStorage.getItem('rh_myname')||'',ts:new Date().toISOString()};state.ownerUids={[_u.uid]:{...state.memberUids[_u.uid]}};}
     const savePromise=db.collection('houses').doc(code).set(sanitizeForFirestore(state));
     const timeoutPromise=new Promise((_,reject)=>setTimeout(()=>reject(new Error('Connection timeout — check internet')),10000));
     await Promise.race([savePromise, timeoutPromise]);
@@ -3516,7 +3540,7 @@ async function obJoinFromStep0(){
       return;
     }
     const snap=await db.collection('houses').doc(code).get();
-    const data=snap.data();
+    const data=cleanIncoming(snap.data());
     setDbg('Got response. data='+(data?'yes':'null'));
 
     if(!data){
@@ -3534,7 +3558,7 @@ async function obJoinFromStep0(){
     if(!exists){
       state.roommates.push({id:++nextId,name,initial:name.substring(0,2).toUpperCase(),color:COLORS[state.roommates.length%COLORS.length]});
       setDbg('Adding you as new member…');
-      await db.collection('houses').doc(code).set(sanitizeForFirestore(state));
+      await db.collection('houses').doc(code).update({roommates:sanitizeForFirestore(state.roommates)});
     }
     saveKnownHouse(code, state.flatName, name);
     resolveLocalMember();
@@ -4163,7 +4187,7 @@ async function switchToHouse(code){
     const _ms=await ensureMembership(code);
     if(_ms==='pending'){showWaitingApproval(code);return;}
     const snap=await db.collection('houses').doc(code).get();
-    const data=snap.data();
+    const data=cleanIncoming(snap.data());
     if(!data){showToast('House not found');return;}
     // Stop current listener
     if(unsubscribe)unsubscribe();
@@ -4255,7 +4279,7 @@ function logActivity(icon, text){
   if(!state.activityLog)state.activityLog=[];
   state.activityLog.unshift({
     ts:new Date().toISOString(),
-    icon, text,
+    icon, text:cleanText(String(text)),
     memberId:localMemberId
   });
   // Keep last 300 entries total
@@ -4673,7 +4697,7 @@ function bootApp(){
     }).then(snap=>{
       const data=snap.data();
       if(data && !inCreateFlow){
-        state=Object.assign(state,data);
+        state=Object.assign(state,cleanIncoming(data));
         state.groupCode=savedCode;
         resolveLocalMember();
         obEnterApp();
@@ -5062,16 +5086,10 @@ async function ensureMembership(code,name){
   const info={name:name||localStorage.getItem('rh_myname')||'',ts:new Date().toISOString(),
     device:_isIOS()?'iPhone':(/android/i.test(navigator.userAgent)?'Android':'Computer')};
   try{
-    await ref.update({['memberUids.'+u.uid]:info});
-    return 'member';
-  }catch(e){
-    if(e.code==='not-found')return 'missing';
-    if(e.code!=='permission-denied')return 'error';
-  }
-  try{
     await ref.update({['pendingUids.'+u.uid]:info});
     return 'pending';
   }catch(e){
+    if(e.code!=='permission-denied'&&e.code!=='not-found')return 'error';
     return 'missing';
   }
 }
@@ -5082,7 +5100,7 @@ function showWaitingApproval(code){
     el=document.createElement('div');
     el.id='rh-waiting';
     el.style.cssText='position:fixed;inset:0;z-index:99999;background:#6B1010;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px;text-align:center;font-family:Inter,sans-serif';
-    el.innerHTML='<div style="font-size:44px">⏳</div><div style="font-size:20px;font-weight:700;margin:12px 0">Waiting for approval</div><div style="font-size:14px;line-height:1.5;max-width:320px;opacity:.9">For security, new phones must be approved. Ask a housemate to open The Red House and tap <b>Approve</b>.</div>';
+    el.innerHTML='<div style="font-size:44px">⏳</div><div style="font-size:20px;font-weight:700;margin:12px 0">Waiting for approval</div><div style="font-size:14px;line-height:1.5;max-width:320px;opacity:.9">For security, new phones must be approved. Ask the house admin to open The Red House and tap <b>Approve</b>.</div>';
     document.body.appendChild(el);
   }
   clearInterval(window._rhWaitTimer);
@@ -5092,9 +5110,15 @@ function showWaitingApproval(code){
   },15000);
 }
 
+// ── House admin: the only one who approves, rejects or removes phones ──
+// The real lock is in firestore.rules; the app only shows the right buttons.
+const myUid=()=>((firebase.auth&&firebase.auth().currentUser)||{}).uid||'';
+const isHouseAdmin=()=>!!(state.ownerUids&&state.ownerUids[myUid()]);
+
 function renderPendingRequests(){
-  const pend=state.pendingUids||{};
+  const pend=isHouseAdmin()?(state.pendingUids||{}):{};
   const ids=Object.keys(pend);
+  renderAccessCard();
   let el=document.getElementById('rh-pending');
   if(!ids.length){if(el)el.remove();return;}
   if(!el){
@@ -5124,7 +5148,59 @@ function renderPendingRequests(){
   });
 }
 
+function renderAccessCard(){
+  const el=document.getElementById('house-access');
+  if(!el)return;
+  el.textContent='';
+  const add=(tag,css,txt,parent)=>{const n=document.createElement(tag);n.style.cssText=css;if(txt)n.textContent=txt;(parent||el).appendChild(n);return n;};
+  const note='font-size:12px;line-height:1.45;color:var(--ink2);margin-bottom:8px';
+  const btn='border:none;border-radius:8px;padding:9px 12px;font-size:12px;font-weight:600;cursor:pointer;font-family:Inter,sans-serif;';
+  const owners=state.ownerUids,members=state.memberUids||{},plain=x=>cleanName(String(x||'').replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&#39;/g,"'"));
+  if(!state.groupCode||!members[myUid()]){add('div',note,'Connect to the house to see this.');return;}
+  if(!owners){
+    add('div',note,'This house has no admin yet, so nobody can approve new phones.');
+    add('button',btn+'background:var(--red);color:#fff','Make this phone the admin').onclick=claimAdmin;
+    return;
+  }
+  if(!isHouseAdmin()){
+    const names=[...new Set(Object.keys(owners).map(u=>plain((members[u]||owners[u]||{}).name)).filter(Boolean))].join(', ');
+    add('div',note,'New phones are approved by the house admin'+(names?': '+names:'')+'.');
+    return;
+  }
+  add('div',note,'Only you can approve new phones. Remove the ones that are no longer used.');
+  Object.keys(members).sort((a,b)=>(b===myUid())-(a===myUid())||String(plain((members[a]||{}).name)).localeCompare(plain((members[b]||{}).name))).forEach(uid=>{
+    const m=members[uid]||{},me=uid===myUid(),adm=!!owners[uid];
+    const row=add('div','display:flex;align-items:center;gap:8px;padding:9px 0;border-top:0.5px solid var(--border-light)');
+    const info=add('div','flex:1;min-width:0','',row);
+    add('div','font-size:13px;font-weight:600;overflow-wrap:anywhere',(plain(m.name)||'No name')+(me?' (this phone)':''),info);
+    add('div','font-size:11px;color:var(--ink3)',[adm?'Admin':'',m.device||'',String(m.approved||m.ts||'').slice(0,10)].filter(Boolean).join(' · '),info);
+    if(me)return;
+    if(!adm)add('button',btn+'background:var(--red-pale);color:var(--red)','Make admin',row).onclick=()=>makeAdmin(uid,plain(m.name));
+    add('button',btn+'background:none;color:var(--ink2);border:1px solid var(--border)','Remove',row).onclick=()=>removePhone(uid,plain(m.name));
+  });
+}
+async function accessUpdate(upd,okMsg){
+  try{await db.collection('houses').doc(state.groupCode).update(upd);showToast(okMsg);return true;}
+  catch(e){console.error(e);showToast(e.code==='permission-denied'?'Not allowed: only the house admin can do this':'Could not update — try again');return false;}
+}
+async function claimAdmin(){
+  if(!confirm('Make this phone the house admin? From then on, only you can approve new phones.'))return;
+  const m=(state.memberUids||{})[myUid()]||{};
+  await accessUpdate({['ownerUids.'+myUid()]:{name:m.name||localStorage.getItem('rh_myname')||'',ts:new Date().toISOString()}},'✓ This phone is the house admin');
+}
+async function makeAdmin(uid,name){
+  if(!confirm('Make '+(name||'this phone')+' an admin too? They will be able to approve and remove phones, including yours.'))return;
+  await accessUpdate({['ownerUids.'+uid]:{name:((state.memberUids||{})[uid]||{}).name||'',ts:new Date().toISOString()}},'✓ Admin added');
+}
+async function removePhone(uid,name){
+  if(!confirm('Remove the phone of '+(name||'this person')+'? It will need your approval to enter again.'))return;
+  const del=firebase.firestore.FieldValue.delete(),upd={['memberUids.'+uid]:del};
+  if((state.ownerUids||{})[uid])upd['ownerUids.'+uid]=del;
+  await accessUpdate(upd,'✓ Phone removed');
+}
+
 async function decidePending(uid,approve){
+  if(!isHouseAdmin())return;
   const ref=db.collection('houses').doc(state.groupCode);
   const p=(state.pendingUids||{})[uid]||{};
   const upd={['pendingUids.'+uid]:firebase.firestore.FieldValue.delete()};
