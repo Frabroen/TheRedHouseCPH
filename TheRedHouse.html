@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#8B1A1A">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -709,17 +709,18 @@ input, textarea, select{border-radius:14px !important}
 
 
 /* ── HEADER, one row ── */
-.app-brand{min-width:0}
+.app-brand{min-width:0;flex:1}
+.app-brand>div{min-width:0}
+.app-sub{font-size:12px;line-height:1.3;letter-spacing:0;text-transform:none;color:rgba(255,255,255,.8);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .app-name{white-space:nowrap}
 #year-select{flex-shrink:0;min-height:32px;padding:0 9px;border:none;border-radius:10px;background:rgba(0,0,0,0.24);color:#fff;font:600 13px Inter,sans-serif;-webkit-appearance:none;appearance:none;cursor:pointer}
-.header-actions{min-width:0;flex-shrink:1}
-.flat-chip{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.header-actions{flex-shrink:0}
 .sync-bar{font-size:12px;color:#fff;flex-shrink:0}
 .sync-dot{width:8px;height:8px}
 .sync-bar.ok #sync-label{display:none}
 
 /* ── SHEETS: every window has the same bar, always visible ── */
-.sheet-panel{width:100%;max-width:480px;margin:0 auto;box-sizing:border-box;overscroll-behavior:contain;padding-top:0!important;max-height:calc(100dvh - env(safe-area-inset-top) - 28px)!important;padding-bottom:calc(24px + env(safe-area-inset-bottom))!important}
+.sheet-panel{width:100%;max-width:480px;margin:0 auto;box-sizing:border-box;overscroll-behavior:contain;padding-top:0!important;max-height:88vh!important;padding-bottom:calc(24px + env(safe-area-inset-bottom))!important}
 .sheet-panel.flat{padding-bottom:0!important}
 .sheet-panel.flat>:last-child{padding-bottom:calc(24px + env(safe-area-inset-bottom))!important}
 .sheet-head{position:sticky;top:0;z-index:6;display:grid;grid-template-columns:minmax(84px,1fr) auto minmax(84px,1fr);align-items:center;background:var(--white);border-radius:16px 16px 0 0;border-bottom:1px solid var(--border-light);margin:0 -16px 14px;padding:14px 6px 4px;touch-action:none;flex-shrink:0}
@@ -907,12 +908,12 @@ input, textarea, select{border-radius:14px !important}
         </svg>
         <div>
           <div class="app-name">The Red House</div>
+          <div class="app-sub" id="flat-name-label"></div>
         </div>
         <select id="year-select" aria-label="Year" onchange="changeYearTo(parseInt(this.value))"></select>
       </div>
       <div class="header-actions">
         <div class="sync-bar"><div class="sync-dot" id="sync-dot"></div><span id="sync-label">saved</span></div>
-        <div class="flat-chip" id="flat-name-label" onclick="changeFlatName()">Overgaden</div>
         <button class="notif-btn" id="notif-btn" onclick="toggleNotifPanel()" title="Notifications" style="display:none">
           <i class="ti ti-bell" aria-hidden="true"></i>
           <span class="notif-badge" id="notif-badge" style="display:none"></span>
@@ -1445,7 +1446,7 @@ var state={
   groupCode:null,
 };
 
-const APP_VERSION="v28-back";
+const APP_VERSION="v29-header";
 console.log("The Red House "+APP_VERSION);
 let currentYear       =new Date().getFullYear();
 let currentWeekNum    =getISOWeek(new Date());
@@ -1664,7 +1665,7 @@ function setSyncStatus(s){
   lbl.parentNode.classList.toggle('ok',s==='saved');
   // The house name is only worth showing when it is not the app's own name
   const chip=document.getElementById('flat-name-label');
-  if(chip)chip.style.display=/^the red house( cph)?$/i.test((state.flatName||'').trim())?'none':'';
+  if(chip){chip.textContent=state.flatName||'';chip.style.display=/^(the red house( cph)?)?$/i.test((state.flatName||'').trim())?'none':'';}
 }
 
 function refreshCurrentTab(){
