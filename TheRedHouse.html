@@ -1480,10 +1480,13 @@ let addMemberOpt      ='all';
 // ══════════════════════════════════════════════
 
 // Write state to Firestore (debounced 400ms)
-let saveTimer=null;
+let saveTimer=null,_saveId=0;
+let _dirty=false; // there are edits here that the server doesn't have yet
 function save(){
+  _dirty=true;
   setSyncStatus('syncing');
   clearTimeout(saveTimer);
+  const _mySave=++_saveId;
   saveTimer=setTimeout(async()=>{
     if(!state.groupCode){setSyncStatus('saved');return;}
     try{
@@ -1493,28 +1496,43 @@ function save(){
       // simultaneous edits to different parts (bills, tasks, chat...) never overwrite each other.
       const _changed={};
       Object.keys(_pl).forEach(k=>{
-        if(ACCESS_KEYS.includes(k))return;
+        if(NOT_IN_SAVE.includes(k))return;
         const j=JSON.stringify(_pl[k]);
         if(_lastSynced[k]!==j)_changed[k]=_pl[k];
       });
       Object.keys(_lastSynced).forEach(k=>{
-        if(!(k in _pl)&&!ACCESS_KEYS.includes(k))_changed[k]=firebase.firestore.FieldValue.delete();
+        if(!(k in _pl)&&!NOT_IN_SAVE.includes(k))_changed[k]=firebase.firestore.FieldValue.delete();
       });
-      if(!Object.keys(_changed).length){setSyncStatus('saved');return;}
+      const _log=_newLog;_newLog=[];
+      if(_log.length)_changed.activityLog=(state.activityLog||[]).length>LOG_MAX+40
+        ?sanitizeForFirestore(sortedLog().slice(0,LOG_MAX))
+        :firebase.firestore.FieldValue.arrayUnion(..._log);
+      if(!Object.keys(_changed).length){_dirty=false;setSyncStatus('saved');return;}
       const _ref=db.collection('houses').doc(state.groupCode);
       try{
         await _ref.update(_changed);
       }catch(err){
         if(err&&err.code==='not-found')await _ref.set(_pl);
-        else throw err;
+        else{_newLog=[..._log,..._newLog];throw err;}
       }
       _rememberSynced(_pl);
+      if(_mySave===_saveId)_dirty=false;
       setSyncStatus('saved');
     }catch(e){
       console.error('Firestore save error:',e);
       setSyncStatus('offline');
     }
   },400);
+}
+
+// Fields edited here and not saved yet: a change arriving from another phone
+// in that moment must not wipe them
+function unsavedEdits(){
+  const mine={};
+  if(!_dirty||!Object.keys(_lastSynced).length)return mine;
+  const now=sanitizeForFirestore(state);
+  Object.keys(now).forEach(k=>{if(!NOT_IN_SAVE.includes(k)&&_lastSynced[k]!==JSON.stringify(now[k]))mine[k]=state[k];});
+  return mine;
 }
 
 // Last version of each top-level field known to be on the server
@@ -1544,6 +1562,7 @@ function cleanIncoming(v){
 
 // Who can get in. Only the house admin changes these, and never through save().
 const ACCESS_KEYS=['memberUids','pendingUids','ownerUids','joinOpenUntil'];
+const NOT_IN_SAVE=[...ACCESS_KEYS,'activityLog'];
 
 // Subscribe to real-time updates from Firestore
 function subscribeToHouse(code){
@@ -1553,8 +1572,10 @@ function subscribeToHouse(code){
     (snap)=>{
       const data=snap.data();
       if(data){
+        const _mine=unsavedEdits();
         _rememberSynced(sanitizeForFirestore(data));
-        state=Object.assign(state, cleanIncoming(data));
+        state=Object.assign(state, cleanIncoming(data), _mine);
+        if(_newLog.length)state.activityLog=[...[..._newLog].reverse(),...(state.activityLog||[])];
         ACCESS_KEYS.forEach(k=>{if(!(k in data))delete state[k];});
         state.groupCode=code;
         recomputeNextId();
@@ -1585,7 +1606,11 @@ function subscribeToHouse(code){
         try{renderPendingRequests();}catch(e){console.error(e);}
         try{migrateBillFiles();}catch(e){console.error(e);}
         const _who=state.roommates.find(r=>r.id===localMemberId);
-        if(!window._loggedConnect){window._loggedConnect=true;logActivity('🟢',(_who?cleanName(_who.name):'Someone')+' connected');}
+        // Once a day per phone: more than that pushed the useful entries out of the log
+        const _cd='rh_connected_'+code,_td=new Date().toLocaleDateString('sv');
+        if(_who&&localStorage.getItem(_cd)!==_td){localStorage.setItem(_cd,_td);logActivity('🟢','Opened the app');}
+        const _lm=document.getElementById('activity-log-modal');
+        if(_lm&&_lm.style.display==='flex')renderActivityLog();
         updateNotifBadge();
         updateBillBadges();
         refreshCurrentTab();
@@ -2279,6 +2304,7 @@ function markDone(key){
   if(!state.cleaningDone)state.cleaningDone={};
   _lastAction={type:'done',key,prev:false};
   state.cleaningDone[key]=true;
+  logActivity('🧹','Cleaning done: '+key.replace('-',' '));
   save();
   renderSchedule();
   const hero=document.getElementById('week-hero');
@@ -2310,9 +2336,11 @@ function toggleYearDone(key, currentlyDone){
   _lastAction={type:'done',key,prev:currentlyDone};
   if(currentlyDone){
     delete state.cleaningDone[key];
+    logActivity('↩','Cleaning marked as pending: '+key.replace('-',' '));
     showToast('↩ Marked as pending');
   } else {
     state.cleaningDone[key]=true;
+    logActivity('🧹','Cleaning done: '+key.replace('-',' '));
     showToast('✓ Marked done');
   }
   save();renderSchedule();
@@ -2789,7 +2817,7 @@ function sendTaskComment(taskId){
 }
 
 function toggleTask(id){const t=state.tasks.find(x=>x.id===id);if(t){t.done=!t.done;if(t.done){t.doneBy=localMemberId||null;t.doneAt=new Date().toISOString();}else{delete t.doneBy;delete t.doneAt;}if(t.done){addNotif('task_done','Task completed: '+t.name,'✅');logActivity('✅','Task completed: '+t.name);}save();renderTasks();}}
-function deleteTask(id){state.tasks=state.tasks.filter(t=>t.id!==id);save();renderTasks();showToast('Task removed');}
+function deleteTask(id){const _t=state.tasks.find(x=>x.id===id);if(_t)logActivity('🗑','Task deleted: '+_t.name);state.tasks=state.tasks.filter(t=>t.id!==id);save();renderTasks();showToast('Task removed');}
 
 let localMemberId=null; // set after login
 
@@ -3204,6 +3232,7 @@ function addExpense(){
     receiptType:expReceiptType||null,
     highlighted:false
   });
+  logActivity('💶','Expense added: '+name+' ('+amt+' kr)');
   closeModal();
   document.getElementById('e-name').value='';
   document.getElementById('e-amt').value='';
@@ -4020,6 +4049,8 @@ async function viewBill(id){
 
 function deleteBill(id){
   if(!confirm('Delete this bill?'))return;
+  const _b=(state.bills||[]).find(b=>b.id===id);
+  if(_b)logActivity('🗑','File deleted: '+(_b.name||'bill'));
   state.bills=(state.bills||[]).filter(b=>b.id!==id);
   try{billFileRef(id).delete();}catch(e){}
   save(); renderBills(); showToast('Deleted');
@@ -4275,24 +4306,27 @@ const MAX_WEEK_NOTE    = 300;
 // ══════════════════════════════════════════════
 // ACTIVITY LOG (Firestore, filtered by member)
 // ══════════════════════════════════════════════
+// New entries travel with the next save() and are added one by one (arrayUnion),
+// so two phones logging at the same time never erase each other's entries.
+const LOG_MAX=200;
+let _newLog=[];
 function logActivity(icon, text){
   if(!state.groupCode||!localMemberId)return;
-  if(!state.activityLog)state.activityLog=[];
-  state.activityLog.unshift({
-    ts:new Date().toISOString(),
-    icon, text:cleanText(String(text)),
-    memberId:localMemberId
-  });
-  // Keep last 300 entries total
-  if(state.activityLog.length>120)state.activityLog=state.activityLog.slice(0,120);
+  const entry={ts:new Date().toISOString(),icon,text:cleanText(String(text)),memberId:localMemberId};
+  _newLog.push(entry);
+  state.activityLog=[entry,...(state.activityLog||[])];
   save();
+}
+// Newest first. "disconnected" entries from older versions are noise, so they are left out
+function sortedLog(){
+  return (state.activityLog||[]).filter(l=>l&&l.icon!=='🔴').sort((a,b)=>String(b.ts).localeCompare(String(a.ts)));
 }
 
 let _logFilter='all';
 function renderActivityLog(){
   const el=document.getElementById('activity-log-list');
   if(!el)return;
-  const all=(state.activityLog||[]);
+  const all=sortedLog();
 
   // Filter chips
   const filterEl=document.getElementById('activity-log-filter');
@@ -4319,9 +4353,11 @@ function renderActivityLog(){
 }
 
 function clearActivityLog(){
-  if(!confirm('Clear your activity log?'))return;
-  state.activityLog=(state.activityLog||[]).filter(l=>l.memberId!==localMemberId);
-  save();renderActivityLog();
+  if(!confirm('Clear your own entries? The ones from other people stay.'))return;
+  state.activityLog=sortedLog().filter(l=>l.memberId!==localMemberId);
+  _newLog=_newLog.filter(l=>l.memberId!==localMemberId);
+  db.collection('houses').doc(state.groupCode).update({activityLog:state.activityLog}).catch(e=>{console.error(e);showToast('Could not update — try again');});
+  renderActivityLog();
 }
 
 
@@ -4871,13 +4907,6 @@ function bootApp(){
 })();
 
 
-// Log when user leaves/closes the app
-document.addEventListener('visibilitychange',()=>{
-  if(document.visibilityState==='hidden'&&localMemberId&&state.groupCode){
-    const _who=state.roommates&&state.roommates.find(r=>r.id===localMemberId);
-    logActivity('🔴',(_who?cleanName(_who.name):'Someone')+' disconnected');
-  }
-});
 // Run boot
 if(document.readyState==='loading'){
   document.addEventListener('DOMContentLoaded', startWithAuth);
@@ -5454,7 +5483,7 @@ async function migrateBillFiles(){
     <div style="display:flex;align-items:center;justify-content:space-between;padding:16px 16px 10px;border-bottom:0.5px solid var(--border-light)">
       <div style="font-size:15px;font-weight:700;color:var(--ink)">📋 Activity Log</div>
       <div style="display:flex;gap:8px;align-items:center">
-        <button onclick="clearActivityLog()" style="font-size:11px;color:var(--ink3);background:none;border:none;cursor:pointer">Clear</button>
+        <button onclick="clearActivityLog()" style="font-size:11px;color:var(--ink3);background:none;border:none;cursor:pointer">Clear mine</button>
         <button onclick="closeActivityLog()" style="background:none;border:none;cursor:pointer;color:var(--ink3);font-size:22px;line-height:1">×</button>
       </div>
     </div>
