@@ -5239,7 +5239,7 @@ const isHouseAdmin=()=>!!(state.ownerUids&&state.ownerUids[myUid()]);
 
 function renderPendingRequests(){
   const pend=isHouseAdmin()?(state.pendingUids||{}):{};
-  const ids=Object.keys(pend);
+  const ids=Object.keys(pend).filter(u=>!(state.memberUids||{})[u]);
   renderAccessCard();
   let el=document.getElementById('rh-pending');
   if(!ids.length){if(el)el.remove();return;}
