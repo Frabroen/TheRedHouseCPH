@@ -2632,12 +2632,13 @@ function renderTasks(){
   const isCur=(wn===currentWeekNum&&year===new Date().getFullYear());
   const{start,end}=getWeekDates(wn,year);
   const f=d=>d.getDate()+'\/'+(d.getMonth()+1);
-  document.getElementById('tasks-week-label').textContent=`Week ${wn}  ·  ${f(start)}–${f(end)}`+(isCur?' (now)':'');
+  const _wl=document.getElementById('tasks-week-label'),_tc=document.getElementById('tasks-count');
+  if(_wl)_wl.textContent=`Week ${wn}  ·  ${f(start)}–${f(end)}`+(isCur?' (now)':'');
   const wStr=isoStr(wn,year);
   const weekTasks=state.tasks.filter(t=>t.week===wStr);
   const pending=weekTasks.filter(t=>!t.done);
   const done=weekTasks.filter(t=>t.done);
-  document.getElementById('tasks-count').textContent=weekTasks.length?`${done.length}/${weekTasks.length} done`:'';
+  if(_tc)_tc.textContent=weekTasks.length?`${done.length}/${weekTasks.length} done`:'';
   const list=document.getElementById('task-list');
   if(!weekTasks.length){list.innerHTML='<div class="empty"><i class="ti ti-circle-check"></i>No urgent tasks this week.</div>';return;}
   let html=pending.map(t=>taskRowHTML(t)).join('');
